@@ -2,18 +2,12 @@ package pool
 
 import (
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
 
 func identity(item int) int64 { return int64(item) }
-
-// stopWorkers closes the queue and waits until every worker has exited.
-// It is a test-only helper until the pool gets its own Close and Wait.
-func stopWorkers(p *Pool) {
-	close(p.jobs)
-	p.workersWG.Wait()
-}
 
 func TestNewRejectsInvalidConfig(t *testing.T) {
 	tests := []struct {
@@ -58,7 +52,9 @@ func TestWorkersRunConcurrently(t *testing.T) {
 	}
 
 	for i := 0; i < workers; i++ {
-		p.jobs <- i
+		if err := p.Submit(i); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Every worker must pick up one item and block inside process.
@@ -74,7 +70,8 @@ func TestWorkersRunConcurrently(t *testing.T) {
 	}
 
 	close(release)
-	stopWorkers(p)
+	p.Close()
+	p.Wait()
 }
 
 func TestWorkersProcessAllItemsAndExit(t *testing.T) {
@@ -89,15 +86,101 @@ func TestWorkersProcessAllItemsAndExit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// More items than the queue size: the sends block until workers make room.
+	// More items than the queue size: Submit blocks until workers make room.
 	for i := 0; i < items; i++ {
-		p.jobs <- i
+		if err := p.Submit(i); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	// Returns only after every worker has drained the queue and exited.
-	stopWorkers(p)
+	p.Close()
+	p.Wait() // returns only after every worker has drained the queue and exited
 
 	if got := len(processed); got != items {
 		t.Fatalf("processed %d items, want %d", got, items)
 	}
+}
+
+func TestSubmitAfterCloseReturnsErrClosed(t *testing.T) {
+	p, err := New(1, 1, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p.Close()
+	if err := p.Submit(1); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Submit() after Close() error = %v, want %v", err, ErrClosed)
+	}
+	p.Wait()
+}
+
+func TestCloseIsIdempotent(t *testing.T) {
+	p, err := New(2, 2, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A second close of a channel panics; Close must guard against it.
+	p.Close()
+	p.Close()
+	p.Wait()
+}
+
+func TestConcurrentSubmitAndClose(t *testing.T) {
+	const (
+		producers         = 8
+		itemsPerProducer  = 200
+		maxItems          = producers * itemsPerProducer
+		workers, queueCap = 4, 2
+	)
+	processed := make(chan int, maxItems) // large enough that process never blocks
+	firstDone := make(chan struct{})      // closed after the first item is processed
+	var once sync.Once
+
+	p, err := New(workers, queueCap, func(item int) int64 {
+		processed <- item
+		once.Do(func() { close(firstDone) })
+		return int64(item)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Each producer reports how many of its items Submit accepted.
+	accepted := make(chan int, producers)
+	var producersWG sync.WaitGroup
+	producersWG.Add(producers)
+	for i := 0; i < producers; i++ {
+		go func() {
+			defer producersWG.Done()
+			n := 0
+			for j := 0; j < itemsPerProducer; j++ {
+				if err := p.Submit(j); err != nil {
+					if !errors.Is(err, ErrClosed) {
+						t.Errorf("Submit() error = %v, want nil or %v", err, ErrClosed)
+					}
+					break
+				}
+				n++
+			}
+			accepted <- n
+		}()
+	}
+
+	// Close while the producers are still submitting:
+	// some items are accepted, the rest are rejected with ErrClosed.
+	<-firstDone
+	p.Close()
+	p.Wait()
+	producersWG.Wait()
+	close(accepted)
+
+	total := 0
+	for n := range accepted {
+		total += n
+	}
+	if got := len(processed); got != total {
+		t.Fatalf("processed %d items, but Submit accepted %d", got, total)
+	}
+	t.Logf("Submit accepted %d of %d items before Close", total, maxItems)
 }
