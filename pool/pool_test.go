@@ -184,3 +184,55 @@ func TestConcurrentSubmitAndClose(t *testing.T) {
 	}
 	t.Logf("Submit accepted %d of %d items before Close", total, maxItems)
 }
+
+func TestResultsAggregateAllItems(t *testing.T) {
+	const (
+		producers        = 4
+		itemsPerProducer = 250
+		totalItems       = producers * itemsPerProducer
+	)
+
+	p, err := New(4, 3, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Producer i submits the items i*250+1 .. (i+1)*250, so together
+	// they submit every number from 1 to totalItems exactly once.
+	var producersWG sync.WaitGroup
+	producersWG.Add(producers)
+	for i := 0; i < producers; i++ {
+		go func() {
+			defer producersWG.Done()
+			for j := 1; j <= itemsPerProducer; j++ {
+				if err := p.Submit(i*itemsPerProducer + j); err != nil {
+					t.Errorf("Submit() error = %v", err)
+					return
+				}
+			}
+		}()
+	}
+
+	producersWG.Wait()
+	p.Close()
+	p.Wait()
+
+	sum, count := p.Results()
+	const wantSum = totalItems * (totalItems + 1) / 2 // 1 + 2 + ... + totalItems
+	if sum != wantSum || count != totalItems {
+		t.Fatalf("Results() = (%d, %d), want (%d, %d)", sum, count, wantSum, totalItems)
+	}
+}
+
+func TestResultsWithNoItems(t *testing.T) {
+	p, err := New(2, 2, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	p.Wait()
+
+	if sum, count := p.Results(); sum != 0 || count != 0 {
+		t.Fatalf("Results() = (%d, %d), want (0, 0)", sum, count)
+	}
+}

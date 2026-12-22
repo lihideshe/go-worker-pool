@@ -7,7 +7,7 @@ import (
 
 // ProcessFunc processes a single item and returns its result.
 // It must be safe for concurrent use and must return in finite time.
-// It must not call Submit or Close on the pool that runs it.
+// It must not call Submit, Close or Wait on the pool that runs it.
 type ProcessFunc func(item int) int64
 
 // Errors returned by New for an invalid configuration.
@@ -32,6 +32,11 @@ type Pool struct {
 	// while a send is in progress.
 	closeMu sync.RWMutex
 	closed  bool
+
+	// resultMu guards sum and count, so that both are always updated together.
+	resultMu sync.Mutex
+	sum      int64 // sum of the results of all processed items
+	count    int64 // number of processed items
 }
 
 // New creates a pool with the given number of workers and queue size,
@@ -95,10 +100,28 @@ func (p *Pool) Wait() {
 	p.workersWG.Wait()
 }
 
+// Results returns the sum of all results and the number of processed items.
+// After Wait returns, the values are final. Called earlier, it returns a
+// consistent snapshot of the items processed so far.
+func (p *Pool) Results() (sum, count int64) {
+	p.resultMu.Lock()
+	defer p.resultMu.Unlock()
+	return p.sum, p.count
+}
+
 // worker processes items until the jobs channel is closed and drained.
 func (p *Pool) worker() {
 	defer p.workersWG.Done()
 	for item := range p.jobs {
-		p.process(item)
+		result := p.process(item) // runs outside the lock, so workers process in parallel
+		p.addResult(result)
 	}
+}
+
+// addResult adds one item's result to the aggregate.
+func (p *Pool) addResult(result int64) {
+	p.resultMu.Lock()
+	defer p.resultMu.Unlock()
+	p.sum += result
+	p.count++
 }
