@@ -415,27 +415,26 @@ func TestCloseIsIdempotent(t *testing.T) {
 
 func TestConcurrentSubmitAndClose(t *testing.T) {
 	const (
+		workers          = 4
 		producers        = 8
 		itemsPerProducer = 200
+		maxItems         = producers * itemsPerProducer
 	)
 
-	const closeAfter = 100 // close once this many items have been processed
-
 	var mu sync.Mutex
-	processed := make(map[int]int) // item id -> how many times it was processed
-	total := 0                     // number of process calls so far
-	ready := make(chan struct{})   // closed when total reaches closeAfter
+	processed := make(map[int]int)           // item id -> how many times it was processed
+	started := make(chan struct{}, maxItems) // one signal per item that entered process
+	gate, openGate := newGate()
 
-	p := newPool(t, 4, 2, func(item int) int64 {
+	p := newPool(t, workers, 2, func(item int) int64 {
 		mu.Lock()
 		processed[item]++
-		total++
-		if total == closeAfter {
-			close(ready)
-		}
 		mu.Unlock()
+		started <- struct{}{}
+		<-gate
 		return 1
 	})
+	t.Cleanup(openGate) // registered after newPool, so it runs first
 
 	// Each producer sends back the ids that Submit accepted.
 	acceptedc := make(chan []int, producers)
@@ -458,9 +457,21 @@ func TestConcurrentSubmitAndClose(t *testing.T) {
 		}()
 	}
 
-	// Close while the producers are still submitting:
-	// some items are accepted, the rest are rejected with ErrClosed.
-	waitFor(t, ready, "the first items to be processed")
+	// Wait until every worker is stuck on the gate. The queue then fills up
+	// and the producers block inside Submit.
+	for i := 0; i < workers; i++ {
+		waitFor(t, started, "all workers to start an item")
+	}
+
+	// Start Close while producers are blocked, then let the workers go.
+	// Some items are accepted, the rest are rejected with ErrClosed.
+	closed := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closed)
+	}()
+	openGate()
+	waitFor(t, closed, "Close")
 	closeAndWait(t, p)
 
 	want := make(map[int]bool)
@@ -475,6 +486,7 @@ func TestConcurrentSubmitAndClose(t *testing.T) {
 		}
 	}
 
+	// Wait has returned, so all writes to processed happened before this point.
 	checkExactlyOnce(t, processed, want)
-	t.Logf("Submit accepted %d of %d items before Close", len(want), producers*itemsPerProducer)
+	t.Logf("Submit accepted %d of %d items before Close", len(want), maxItems)
 }
