@@ -1,9 +1,4 @@
-// Command demo runs a worker pool fed by several concurrent producers and
-// prints the aggregated result.
-//
-// Example:
-//
-//	go run ./cmd/demo -workers 4 -queue 10 -producers 3 -items 1000
+// Command demo demonstrates a worker pool with concurrent producers.
 package main
 
 import (
@@ -42,7 +37,7 @@ func run() error {
 		return errors.New("delay must not be negative")
 	}
 
-	// The work per item: sleep to simulate a slow task, then double the item.
+	// Simulate work before returning the result.
 	work := *delay
 	process := func(item int) int64 {
 		time.Sleep(work)
@@ -56,10 +51,8 @@ func run() error {
 		return fmt.Errorf("create pool: %w", err)
 	}
 
-	// Producer i submits the items i+1, i+1+producers, i+1+2*producers, ...
-	// so together the producers submit every number from 1 to items once.
-	// Submit blocks while the queue is full, which slows the producers down
-	// to the speed of the workers (backpressure).
+	// Producers submit distinct items, covering 1 through items exactly once.
+	// A full queue blocks Submit, providing backpressure.
 	errc := make(chan error, *producers)
 	var producersWG sync.WaitGroup
 	producersWG.Add(*producers)

@@ -7,18 +7,13 @@ import (
 	"time"
 )
 
-// testTimeout bounds every wait in these tests, so a bug that blocks
-// forever makes the test fail with a clear message instead of hanging.
+// testTimeout limits asynchronous test waits.
 const testTimeout = 5 * time.Second
 
-// ---------------------------------------------------------------------------
 // Helpers
-// ---------------------------------------------------------------------------
-
 func identity(item int) int64 { return int64(item) }
 
-// newPool creates a pool and registers a cleanup that closes it and waits for
-// its workers, so that no worker goroutine outlives the test.
+// newPool creates a pool and registers cleanup.
 func newPool(t *testing.T, workers, queueSize int, process ProcessFunc) *Pool {
 	t.Helper()
 	p, err := New(workers, queueSize, process)
@@ -29,15 +24,14 @@ func newPool(t *testing.T, workers, queueSize int, process ProcessFunc) *Pool {
 	return p
 }
 
-// newGate returns a channel that blocks every receiver until open is called.
-// open may be called more than once.
+// newGate blocks receivers until opened. Opening is idempotent.
 func newGate() (gate <-chan struct{}, open func()) {
 	ch := make(chan struct{})
 	var once sync.Once
 	return ch, func() { once.Do(func() { close(ch) }) }
 }
 
-// waitFor fails the test if done is not closed within testTimeout.
+// waitFor waits for a signal with a timeout.
 func waitFor(t *testing.T, done <-chan struct{}, what string) {
 	t.Helper()
 	select {
@@ -70,16 +64,14 @@ func closeAndWait(t *testing.T, p *Pool) {
 	waitFor(t, done, "Close and Wait")
 }
 
-// submitAsync calls Submit in a new goroutine. The returned channel
-// receives Submit's error once Submit returns.
+// submitAsync runs Submit asynchronously and returns its error channel.
 func submitAsync(p *Pool, item int) <-chan error {
 	errc := make(chan error, 1)
 	go func() { errc <- p.Submit(item) }()
 	return errc
 }
 
-// requireSubmitted waits for an asynchronous Submit and fails the test
-// if it returned an error or did not return within testTimeout.
+// requireSubmitted checks that Submit succeeds before the timeout.
 func requireSubmitted(t *testing.T, errc <-chan error) {
 	t.Helper()
 	select {
@@ -92,8 +84,7 @@ func requireSubmitted(t *testing.T, errc <-chan error) {
 	}
 }
 
-// checkExactlyOnce fails the test unless every id in want was processed
-// exactly once and no other id was processed.
+// checkExactlyOnce verifies no missing, duplicate or unexpected items.
 func checkExactlyOnce(t *testing.T, processed map[int]int, want map[int]bool) {
 	t.Helper()
 	for id := range want {
@@ -111,9 +102,7 @@ func checkExactlyOnce(t *testing.T, processed map[int]int, want map[int]bool) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // Input validation
-// ---------------------------------------------------------------------------
 
 func TestNewRejectsInvalidConfig(t *testing.T) {
 	tests := []struct {
@@ -143,9 +132,7 @@ func TestNewRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // Concurrency and backpressure
-// ---------------------------------------------------------------------------
 
 func TestWorkersRunConcurrently(t *testing.T) {
 	const workers = 4
@@ -163,8 +150,8 @@ func TestWorkersRunConcurrently(t *testing.T) {
 		requireSubmitted(t, submitAsync(p, i))
 	}
 
-	// Each worker takes one item and blocks on the gate, so it cannot take
-	// another one. All signals arrive only if all workers run at the same time.
+	// All workers must start processing before the gate opens.
+
 	for i := 0; i < workers; i++ {
 		waitFor(t, started, "all workers to start an item")
 	}
@@ -199,11 +186,10 @@ func TestSubmitBlocksWhenQueueFull(t *testing.T) {
 	case err := <-blocked:
 		t.Fatalf("Submit on a full queue returned (error = %v), want it to block", err)
 	case <-time.After(50 * time.Millisecond):
-		// Still blocked, as expected.
+
 	}
 
-	// Let the worker finish item 0. It then takes item 1 from the queue,
-	// which frees a slot, so the blocked Submit must now return.
+	// Release the worker to free a queue slot.
 	select {
 	case release <- struct{}{}:
 	case <-time.After(testTimeout):
@@ -218,9 +204,7 @@ func TestSubmitBlocksWhenQueueFull(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // Exactly-once, producers and aggregation
-// ---------------------------------------------------------------------------
 
 func TestEachItemProcessedExactlyOnce(t *testing.T) {
 	const (
@@ -273,8 +257,7 @@ func TestResultsAggregateAllItems(t *testing.T) {
 
 	p := newPool(t, 4, 3, func(item int) int64 { return int64(item) * 2 })
 
-	// Producer i submits the items i*250+1 .. (i+1)*250, so together
-	// they submit every number from 1 to totalItems exactly once.
+	// Producers submit distinct items covering 1 through totalItems.
 	var producersWG sync.WaitGroup
 	producersWG.Add(producers)
 	for i := 0; i < producers; i++ {
@@ -350,10 +333,7 @@ func TestResultsSnapshotIsConsistent(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
 // Shutdown
-// ---------------------------------------------------------------------------
-
 func TestCloseDrainsQueuedItems(t *testing.T) {
 	const (
 		workers   = 2
@@ -409,8 +389,7 @@ func TestSubmitAfterCloseReturnsErrClosed(t *testing.T) {
 func TestCloseIsIdempotent(t *testing.T) {
 	p := newPool(t, 2, 2, identity)
 
-	// A second close of a channel panics, so Close must guard against it,
-	// both for calls at the same time and for calls in a row.
+	// Verify repeated and concurrent Close calls are safe.
 	var closers sync.WaitGroup
 	for i := 0; i < 10; i++ {
 		closers.Add(1)
@@ -469,24 +448,15 @@ func TestConcurrentSubmitAndClose(t *testing.T) {
 		}()
 	}
 
-	// While the gate is closed, at most workers+queueSize Submit calls can
-	// succeed: one item per blocked worker plus a full queue. Each producer
-	// signals before every Submit, so the count of signals is the number of
-	// successful Submits plus one pending Submit per producer. Once it reaches
-	// workers+queueSize+producers, every slot is taken and every producer has
-	// started a Submit that cannot finish until the workers are released.
+	// At most workers+queueSize submissions can succeed while the gate is closed.
+	// Wait for those submissions plus one pending attempt per producer.
 	for i := 0; i < workers+queueSize+producers; i++ {
 		waitFor(t, attempts, "the producers to fill the pool")
 	}
 
-	// Start Close while producers are blocked, then let the workers go.
+	// Start Close concurrently and release the workers.
+	// Exact Submit/Close overlap is not guaranteed due to scheduling.
 	// Some items are accepted, the rest are rejected with ErrClosed.
-	//
-	// Limitation: the test cannot observe that a producer is already parked
-	// in the channel send, or that Close is already waiting for the write
-	// lock, before openGate runs. Both are internal states of Submit and Close
-	// and would need hooks in the pool code. Every interleaving is still
-	// valid, so the checks below hold whatever the order.
 	closed := make(chan struct{})
 	go func() {
 		p.Close()
