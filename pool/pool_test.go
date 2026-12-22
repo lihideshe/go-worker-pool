@@ -204,7 +204,11 @@ func TestSubmitBlocksWhenQueueFull(t *testing.T) {
 
 	// Let the worker finish item 0. It then takes item 1 from the queue,
 	// which frees a slot, so the blocked Submit must now return.
-	release <- struct{}{}
+	select {
+	case release <- struct{}{}:
+	case <-time.After(testTimeout):
+		t.Fatal("timed out waiting for the worker to take the release signal")
+	}
 	requireSubmitted(t, blocked)
 
 	releaseAll()
@@ -312,6 +316,14 @@ func TestResultsSnapshotIsConsistent(t *testing.T) {
 
 	stop := make(chan struct{})
 	readerDone := make(chan struct{})
+	var stopOnce sync.Once
+	stopReader := func() {
+		stopOnce.Do(func() { close(stop) })
+		waitFor(t, readerDone, "the reader")
+	}
+	// Registered after newPool, so it runs first and the reader also stops
+	// when the test fails early.
+	t.Cleanup(stopReader)
 	go func() {
 		defer close(readerDone)
 		for {
@@ -331,8 +343,7 @@ func TestResultsSnapshotIsConsistent(t *testing.T) {
 		requireSubmitted(t, submitAsync(p, i))
 	}
 	closeAndWait(t, p)
-	close(stop)
-	waitFor(t, readerDone, "the reader")
+	stopReader()
 
 	if sum, count := p.Results(); sum != items || count != items {
 		t.Fatalf("Results() = (%d, %d), want (%d, %d)", sum, count, items, items)
@@ -418,19 +429,19 @@ func TestConcurrentSubmitAndClose(t *testing.T) {
 		workers          = 4
 		producers        = 8
 		itemsPerProducer = 200
+		queueSize        = 2
 		maxItems         = producers * itemsPerProducer
 	)
 
 	var mu sync.Mutex
-	processed := make(map[int]int)           // item id -> how many times it was processed
-	started := make(chan struct{}, maxItems) // one signal per item that entered process
+	processed := make(map[int]int)            // item id -> how many times it was processed
+	attempts := make(chan struct{}, maxItems) // one signal before each Submit call
 	gate, openGate := newGate()
 
-	p := newPool(t, workers, 2, func(item int) int64 {
+	p := newPool(t, workers, queueSize, func(item int) int64 {
 		mu.Lock()
 		processed[item]++
 		mu.Unlock()
-		started <- struct{}{}
 		<-gate
 		return 1
 	})
@@ -443,6 +454,7 @@ func TestConcurrentSubmitAndClose(t *testing.T) {
 			var accepted []int
 			for j := 0; j < itemsPerProducer; j++ {
 				id := i*itemsPerProducer + j
+				attempts <- struct{}{}
 				err := p.Submit(id)
 				if errors.Is(err, ErrClosed) {
 					break
@@ -457,14 +469,24 @@ func TestConcurrentSubmitAndClose(t *testing.T) {
 		}()
 	}
 
-	// Wait until every worker is stuck on the gate. The queue then fills up
-	// and the producers block inside Submit.
-	for i := 0; i < workers; i++ {
-		waitFor(t, started, "all workers to start an item")
+	// While the gate is closed, at most workers+queueSize Submit calls can
+	// succeed: one item per blocked worker plus a full queue. Each producer
+	// signals before every Submit, so the count of signals is the number of
+	// successful Submits plus one pending Submit per producer. Once it reaches
+	// workers+queueSize+producers, every slot is taken and every producer has
+	// started a Submit that cannot finish until the workers are released.
+	for i := 0; i < workers+queueSize+producers; i++ {
+		waitFor(t, attempts, "the producers to fill the pool")
 	}
 
 	// Start Close while producers are blocked, then let the workers go.
 	// Some items are accepted, the rest are rejected with ErrClosed.
+	//
+	// Limitation: the test cannot observe that a producer is already parked
+	// in the channel send, or that Close is already waiting for the write
+	// lock, before openGate runs. Both are internal states of Submit and Close
+	// and would need hooks in the pool code. Every interleaving is still
+	// valid, so the checks below hold whatever the order.
 	closed := make(chan struct{})
 	go func() {
 		p.Close()
